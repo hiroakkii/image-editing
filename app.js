@@ -39,6 +39,7 @@ const state = {
   mode: 'hide', // 'hide'（隠す） | 'write'（書き込む）
   annoSel: null, // 選択中の書き込みの id
   cropAspect: 'free', // トリミングの比率
+  includeUnedited: true, // まとめて保存で、未編集の画像も含めて全部を保存する
   saveTarget: 'sub', // フォルダに保存する先：'sub'（開くフォルダ\編集済み）| 'dir'（指定フォルダ）| 'download'（使わない）
   sortOrder: 'name', // 一覧の並び順：'name'（名前順）| 'name-desc'（名前の逆順）| 'added'（選んだ順）
   file: null,
@@ -1772,7 +1773,7 @@ function renderStrip() {
   $('prevBtn').disabled = state.cur <= 0;
   $('nextBtn').disabled = state.cur >= n - 1;
   const edited = state.images.filter(isEdited).length;
-  $('batchBtn').disabled = edited === 0;
+  $('batchBtn').disabled = n === 0; // 未編集も含めて保存できるので、画像があれば押せる
   $('batchBtn').textContent = edited ? `まとめて保存（${edited}）` : 'まとめて保存';
   $('copyBtn').disabled = !(n > 1 && curImage() && isEdited(curImage()));
   const savedCount = state.images.filter((im) => isEdited(im) && !isUnsaved(im)).length;
@@ -1895,6 +1896,13 @@ function sanitizeName(s) {
 
 /** 表示していない画像を、元ファイルと編集手順から書き出す */
 async function renderAndEncode(im) {
+  // 未編集の画像は作り直さず、元のファイルからメタデータだけを取り除く（画質は元のまま）
+  if (!isEdited(im)) {
+    try {
+      const r = await stripMetadata(im);
+      if (r) return r;
+    } catch { /* うまくいかないときは、通常どおり書き出す */ }
+  }
   if (im === curImage() && state.work) return encodeWithAnnos(state.work, im);
   const img = await decodeFile(im.file);
   const c = makeCanvas(im.W, im.H, im.colorSpace);
@@ -1913,6 +1921,89 @@ async function renderAndEncode(im) {
     if (out.temp) releaseCanvas(out.canvas);
     releaseCanvas(c);
   }
+}
+
+/* ---------- 未編集の画像：画質を変えずにメタデータだけを取り除く ---------- */
+
+function concatBytes(parts) {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let o = 0;
+  for (const p of parts) { out.set(p, o); o += p.length; }
+  return out;
+}
+
+/** PNG：文字情報・EXIF・日時のチャンクだけを外す（画像のデータと色の情報はそのまま） */
+function stripPng(u) {
+  const DROP = new Set(['tEXt', 'zTXt', 'iTXt', 'eXIf', 'tIME']);
+  const dv = new DataView(u.buffer, u.byteOffset, u.byteLength);
+  const out = [u.subarray(0, 8)];
+  let p = 8;
+  while (p + 12 <= u.length) {
+    const len = dv.getUint32(p);
+    const type = String.fromCharCode(u[p + 4], u[p + 5], u[p + 6], u[p + 7]);
+    const end = p + 12 + len;
+    if (end > u.length) return null;
+    if (!DROP.has(type)) out.push(u.subarray(p, end));
+    p = end;
+    if (type === 'IEND') return concatBytes(out);
+  }
+  return null;
+}
+
+/** EXIF の向き（1 = そのまま） */
+function exifOrientation(seg) {
+  if (String.fromCharCode(...seg.subarray(4, 10)) !== 'Exif\0\0') return 1;
+  const t = 10;
+  const le = seg[t] === 0x49;
+  const r16 = (i) => (le ? seg[i] | (seg[i + 1] << 8) : (seg[i] << 8) | seg[i + 1]);
+  const r32 = (i) => (le ? (seg[i] | (seg[i + 1] << 8) | (seg[i + 2] << 16)) + seg[i + 3] * 2 ** 24 : seg[i] * 2 ** 24 + ((seg[i + 1] << 16) | (seg[i + 2] << 8) | seg[i + 3]));
+  const ifd = t + r32(t + 4);
+  if (ifd + 2 > seg.length) return 1;
+  const n = r16(ifd);
+  for (let k = 0; k < n; k++) {
+    const e = ifd + 2 + k * 12;
+    if (e + 12 > seg.length) break;
+    if (r16(e) === 0x0112) return r16(e + 8);
+  }
+  return 1;
+}
+
+/** JPEG：EXIF・XMP（APP1）、IPTC（APP13）、コメントだけを外す。画像のデータは作り直さない */
+function stripJpeg(u) {
+  const out = [u.subarray(0, 2)];
+  let p = 2;
+  while (p + 4 <= u.length) {
+    if (u[p] !== 0xff) return null;
+    const m = u[p + 1];
+    if (m === 0xff) { p++; continue; }
+    if (m === 0xda) { out.push(u.subarray(p)); return concatBytes(out); } // ここから先は画像のデータ
+    const len = (u[p + 2] << 8) | u[p + 3];
+    const end = p + 2 + len;
+    if (end > u.length) return null;
+    const seg = u.subarray(p, end);
+    if (m === 0xe1) {
+      // 回転の指定がある写真は、メタデータを外すと向きが変わってしまうので、この方法は使わない
+      if (exifOrientation(seg) !== 1) return null;
+    } else if (m !== 0xed && m !== 0xfe) {
+      out.push(seg); // JFIF・色の情報（ICC）などは残す
+    }
+    p = end;
+  }
+  return null;
+}
+
+async function stripMetadata(im) {
+  if (im.format.kind !== 'png' && im.format.kind !== 'jpeg') return null;
+  const u = new Uint8Array(await im.file.arrayBuffer());
+  if (im.format.kind === 'png' && u[0] === 0x89 && u[1] === 0x50) {
+    const r = stripPng(u);
+    return r && { blob: new Blob([r], { type: 'image/png' }), mime: 'image/png' };
+  }
+  if (im.format.kind === 'jpeg' && u[0] === 0xff && u[1] === 0xd8) {
+    const r = stripJpeg(u);
+    return r && { blob: new Blob([r], { type: 'image/jpeg' }), mime: 'image/jpeg' };
+  }
+  return null;
 }
 
 function downloadFile(file) {
@@ -2014,6 +2105,8 @@ $('resetNameBtn').addEventListener('click', () => {
 const batch = { queue: [], group: null, preparing: false, done: 0, total: 0, token: 0 };
 
 function batchTargets() {
+  // 未編集も含めるときは、一覧の並び順のまま全部（写真アプリで一式がまとまって並ぶように）
+  if ($('includeUnedited').checked) return [...state.images];
   const includeSaved = $('includeSaved').checked;
   return state.images.filter((im) => isEdited(im) && (includeSaved || isUnsaved(im)));
 }
@@ -2021,7 +2114,8 @@ function batchTargets() {
 function openBatch() {
   if (state.sel && !confirm('選択中の範囲はまだ適用されていません。このまま保存しますか？')) return;
   const savedCount = state.images.filter((im) => isEdited(im) && !isUnsaved(im)).length;
-  $('includeSavedRow').hidden = savedCount === 0;
+  $('includeUnedited').checked = state.includeUnedited;
+  $('includeSavedRow').hidden = savedCount === 0 || state.includeUnedited;
   $('includeSaved').checked = false;
   const label = saveFolderLabel();
   $('batchFolderBtn').hidden = !label;
@@ -2078,8 +2172,13 @@ function renderBatch(failed = false) {
   const g = batch.group;
   const remainingAfter = batch.queue.length;
   const rounds = g ? 1 + Math.ceil(remainingAfter / BATCH_FILES) : 0;
+  const all = $('includeUnedited').checked;
+  const editedN = all ? state.images.filter(isEdited).length : batch.total;
   $('batchSummary').textContent = batch.total
-    ? `編集した画像 ${batch.total}枚を保存します。一度に渡す量を抑えるため、最大${BATCH_FILES}枚（${formatBytes(BATCH_BYTES)}）ずつに分けて保存します。`
+    ? (all
+      ? `全${batch.total}枚（編集した画像${editedN}枚・未編集${batch.total - editedN}枚）を一覧の並び順で保存します。未編集の画像は画質を変えずに、位置情報などのメタデータだけを取り除きます。`
+      : `編集した画像 ${batch.total}枚を保存します。`) +
+      `一度に渡す量を抑えるため、最大${BATCH_FILES}枚（${formatBytes(BATCH_BYTES)}）ずつに分けて保存します。`
     : '保存する画像はありません。';
   $('batchProgress').style.width = batch.total ? `${(batch.done / batch.total) * 100}%` : '0';
   const share = $('batchShareBtn'), dl = $('batchDownloadBtn');
@@ -2160,6 +2259,13 @@ $('batchDownloadBtn').addEventListener('click', () =>
 );
 
 $('includeSaved').addEventListener('change', startBatch);
+$('includeUnedited').addEventListener('change', (e) => {
+  state.includeUnedited = e.target.checked;
+  savePrefs();
+  const savedCount = state.images.filter((im) => isEdited(im) && !isUnsaved(im)).length;
+  $('includeSavedRow').hidden = savedCount === 0 || state.includeUnedited;
+  startBatch();
+});
 $('batchDlg').addEventListener('close', () => { batch.token++; batch.group = null; batch.queue = []; });
 
 /* =========================================================
@@ -2603,13 +2709,14 @@ function loadPrefs() {
     if (['name', 'name-desc', 'added'].includes(p.sortOrder)) state.sortOrder = p.sortOrder;
     if (['free', 'orig', '1:1', '4:3', '3:4', '16:9', '9:16', '4:5'].includes(p.cropAspect)) state.cropAspect = p.cropAspect;
     if (['sub', 'dir', 'download'].includes(p.saveTarget)) state.saveTarget = p.saveTarget;
+    if (typeof p.includeUnedited === 'boolean') state.includeUnedited = p.includeUnedited;
   } catch { /* 無視 */ }
 }
 
 function savePrefs() {
   try {
     localStorage.setItem('mosaic-prefs', JSON.stringify({
-      tool: state.tool, effect: state.effect, strength: state.strength, color: state.color, sortOrder: state.sortOrder, cropAspect: state.cropAspect, saveTarget: state.saveTarget,
+      tool: state.tool, effect: state.effect, strength: state.strength, color: state.color, sortOrder: state.sortOrder, cropAspect: state.cropAspect, saveTarget: state.saveTarget, includeUnedited: state.includeUnedited,
     }));
   } catch { /* 無視 */ }
 }
