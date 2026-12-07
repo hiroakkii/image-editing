@@ -2685,6 +2685,36 @@ window.addEventListener('drop', (e) => {
   if (e.dataTransfer?.files?.length) addFiles(e.dataTransfer.files);
 });
 
+// パソコンではコピーした画像（スクリーンショットなど）を Ctrl+V で貼り付けて開ける
+/** 貼り付けた画像に「貼り付け_20261207_153012.png」のような名前を付ける（コピーした画像はどれも image.png になるため） */
+function pastedName(type, n, count) {
+  const d = new Date();
+  const p2 = (v) => String(v).padStart(2, '0');
+  const stamp = `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}_${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
+  const ext = { 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif', 'image/bmp': 'bmp' }[type] || 'png';
+  return `貼り付け_${stamp}${count > 1 ? `_${n + 1}` : ''}.${ext}`;
+}
+function pasteImages(blobs) {
+  const imgs = [...blobs].filter((f) => f && /^image\//.test(f.type));
+  if (!imgs.length) return false;
+  addFiles(imgs.map((f, i) => new File([f], pastedName(f.type, i, imgs.length), { type: f.type, lastModified: Date.now() })));
+  return true;
+}
+window.addEventListener('paste', (e) => {
+  // 文字の入力欄（吹き出しの文字など）への貼り付けはそのまま
+  if (e.target.closest?.('input, textarea, select, [contenteditable="true"]')) return;
+  const dt = e.clipboardData;
+  if (!dt) return;
+  const files = dt.files?.length ? [...dt.files] : [...dt.items].filter((it) => it.kind === 'file').map((it) => it.getAsFile());
+  if (pasteImages(files)) e.preventDefault();
+  else if (dt.types?.includes('text/plain') || dt.types?.includes('text/html')) toast('貼り付けられるのは画像だけです。画像をコピーしてから Ctrl+V を押してください', true);
+});
+// 業務アプリ（まとめ版）のタブの中では、まとめ画面で押した Ctrl+V の画像も受け取る（単独で開いたときは届かない）
+window.addEventListener('message', (e) => {
+  if (e.source !== window.parent || window.parent === window) return;
+  if (e.data?.type === 'image-edit:paste' && Array.isArray(e.data.files)) pasteImages(e.data.files);
+});
+
 window.addEventListener('beforeunload', (e) => {
   if (state.images.some(isUnsaved)) e.preventDefault();
 });
