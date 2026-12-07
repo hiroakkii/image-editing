@@ -168,6 +168,10 @@ svg { fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; 
 }
 .empty-title { font-size: 18px; font-weight: 700; margin: 0 0 8px; }
 .empty-sub { color: var(--muted); margin: 0; line-height: 1.7; font-size: 13px; }
+/* 貼り付けの案内はパソコン（マウスのある端末）だけに出す */
+.empty-sub.pc-only { margin-top: 10px; }
+.empty-sub kbd { font: inherit; font-size: 12px; padding: 0 5px; border: 1px solid var(--muted); border-radius: 4px; }
+@media not ((hover: hover) and (pointer: fine)) { .empty-sub.pc-only { display: none; } }
 
 .zoomctl {
   position: absolute;
